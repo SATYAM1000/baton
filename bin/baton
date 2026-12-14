@@ -1,0 +1,695 @@
+#!/bin/bash
+# Baton — run Claude Code on several accounts, with one shared history.
+#
+# Each account is a Claude Code config folder. Logins stay per account (each
+# folder gets its own keychain entry); sessions, settings, skills and plugins
+# are symlinked to ~/.claude, so any account can resume any session.
+#
+#   main         -> ~/.claude            (Claude Code's default folder)
+#   <name>       -> ~/.claude-acc<name>
+#   active name  -> ~/.claude-active
+#
+# Needs only macOS: bash 3.2 and osascript (JavaScript) for JSON.
+
+set -u
+
+# Files Baton writes (configs hold MCP tokens) are private to the user. The
+# user's own umask is restored before claude starts, so project files are not.
+USER_UMASK=$(umask)
+umask 077
+
+BATON_VERSION="0.1.0"
+BATON_SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+AUTH_TIMEOUT="${BATON_AUTH_TIMEOUT:-15}" # seconds per `claude auth status`
+BATON_HOME="${BATON_HOME:-$HOME/.baton}"
+MAIN_DIR="$HOME/.claude"
+MAIN_JSON="$HOME/.claude.json"
+ACCOUNT_PREFIX="$HOME/.claude-acc"
+ACTIVE_FILE="$HOME/.claude-active"
+SHARED_DIRS="projects file-history plans todos skills plugins agents commands hooks"
+SHARED_FILES="history.jsonl settings.json settings.local.json CLAUDE.md keybindings.json"
+
+if [ -t 1 ]; then
+  B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' C=$'\e[36m' X=$'\e[0m'
+else
+  B="" D="" G="" R="" Y="" C="" X=""
+fi
+
+die() { printf '%sbaton:%s %s\n' "$R" "$X" "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+# ---- accounts ----------------------------------------------------------------
+
+# "1" is the name older setups used for the main account.
+norm() { case "$1" in "" | 1 | main) echo main ;; *) echo "$1" ;; esac; }
+valid_name() { case "$1" in "" | *[!A-Za-z0-9_-]* | -*) return 1 ;; *) return 0 ;; esac; }
+acc_dir() { if [ "$1" = main ]; then echo "$MAIN_DIR"; else echo "$ACCOUNT_PREFIX$1"; fi; }
+acc_json() { if [ "$1" = main ]; then echo "$MAIN_JSON"; else echo "$ACCOUNT_PREFIX$1/.claude.json"; fi; }
+exists() { [ "$1" = main ] || { valid_name "$1" && [ -d "$ACCOUNT_PREFIX$1" ] && [ ! -L "$ACCOUNT_PREFIX$1" ]; }; }
+
+accounts() {
+  echo main
+  local d n
+  for d in "$ACCOUNT_PREFIX"*; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    n="${d#"$ACCOUNT_PREFIX"}"
+    valid_name "$n" && echo "$n"
+  done
+}
+
+# The active account. Never silently falls back to main for a name that is set
+# but gone: that would run on the wrong login (and the wrong bill).
+active() {
+  # BATON_ACCOUNT may be a display name, like every other place a name is typed.
+  local raw n rc
+  raw="${BATON_ACCOUNT:-$(cat "$ACTIVE_FILE" 2>/dev/null)}"
+  n=$(find_account "$raw"); rc=$?
+  [ "$rc" = 2 ] && die "more than one account is called '$raw'. Use its id: $(accounts | tr '\n' ' ')"
+  [ -n "$n" ] || die "active account '$(norm "$raw")' does not exist. Pick one: baton use <name> ($(accounts | tr '\n' ' '))"
+  echo "$n"
+}
+
+# For display only: the active name, or main if it is gone.
+active_or_main() { local n; n=$(norm "$(cat "$ACTIVE_FILE" 2>/dev/null)"); if exists "$n"; then echo "$n"; else echo main; fi; }
+
+# Follow symlinks to the real file, so atomic writes update the target, not the link.
+resolve() {
+  local f="$1" t n=0
+  while [ -L "$f" ] && [ "$n" -lt 20 ]; do
+    t=$(readlink "$f"); case "$t" in /*) f="$t" ;; *) f="$(dirname "$f")/$t" ;; esac
+    n=$((n + 1))
+  done
+  echo "$f"
+}
+
+# Display names. An account's folder can't be renamed after sign-in (Claude Code
+# ties the keychain login to the folder path), so the name people see is a label.
+label_file() { echo "$(acc_dir "$1")/.baton-label"; }
+label_of() { local l; l=$(head -n 1 "$(label_file "$1")" 2>/dev/null); echo "${l:-$1}"; }
+valid_label() {
+  case "$1" in "" | *[[:cntrl:]]*) return 1 ;; esac
+  [ "${#1}" -le 40 ]
+}
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+# An account by folder name or by label (any case).
+find_account() {
+  local n a hit=""; n=$(norm "$1")
+  if exists "$n"; then echo "$n"; return 0; fi
+  for a in $(accounts); do
+    if [ "$(lower "$(label_of "$a")")" = "$(lower "$1")" ]; then
+      [ -n "$hit" ] && return 2 # two accounts share it
+      hit="$a"
+    fi
+  done
+  [ -n "$hit" ] && echo "$hit"
+}
+
+need_account() {
+  [ -n "${1:-}" ] || die "name an account. Have: $(list_names)"
+  local n; n=$(find_account "$1"); local rc=$?
+  [ "$rc" = 2 ] && die "more than one account is called '$1'. Use its id: $(list_names)"
+  [ -n "$n" ] || die "no account '$1'. Have: $(list_names)"
+  echo "$n"
+}
+
+list_names() { local a; for a in $(accounts); do printf '%s ' "$(label_of "$a")"; done; }
+
+label_taken() {
+  local a
+  for a in $(accounts); do
+    [ "$a" = "${2:-}" ] && continue
+    [ "$(lower "$(label_of "$a")")" = "$(lower "$1")" ] && return 0
+    [ "$(lower "$a")" = "$(lower "$1")" ] && return 0
+  done
+  return 1
+}
+
+usage_file() { echo "$(acc_dir "$1")/.baton-usage.json"; }
+
+set_label() { printf '%s\n' "$2" >"$(label_file "$1")"; }
+
+# ---- shared history ----------------------------------------------------------
+
+# True when every shared item that main has is already a link (the usual case).
+is_linked() {
+  local acc="$1" item
+  for item in $SHARED_DIRS; do [ -L "$acc/$item" ] || return 1; done
+  for item in $SHARED_FILES; do [ -L "$acc/$item" ] || [ ! -e "$MAIN_DIR/$item" ] || return 1; done
+  return 0
+}
+
+# Move an account's own copies into ~/.claude once (backed up), then symlink.
+# Locked, so two sessions starting together on a new account can't race.
+link_shared() {
+  [ "$1" = main ] && return 0
+  local acc; acc=$(acc_dir "$1")
+  is_linked "$acc" && return 0
+  [ -w "$acc" ] || die "can't write to $acc (owned by another user? try: sudo chown -R \$USER '$acc')"
+  # A kernel lock (lockf): released by the system even if the holder crashes,
+  # so there is no stale-lock guessing. A big first migration may take a while.
+  lockf -k -t 300 "$acc/.baton.lock" "$BATON_SELF" __link "$1"
+  case $? in
+    0) return 0 ;;
+    75) die "timed out waiting for another baton to finish setting up $1" ;;
+    *) die "could not set up sharing for $1" ;;
+  esac
+}
+
+# Runs under the lock. Another run may have finished the job while we waited.
+cmd__link() { local acc; acc=$(acc_dir "$1"); is_linked "$acc" || _link_shared "$acc"; }
+
+_link_shared() {
+  local acc="$1"
+  local item src bk="$acc/.pre-share-backup-$(date +%Y%m%d%H%M%S)"
+  mkdir -p "$MAIN_DIR"
+  for item in $SHARED_DIRS; do
+    src="$acc/$item"
+    [ -L "$src" ] && continue
+    mkdir -p "$MAIN_DIR/$item"
+    if [ -e "$src" ]; then
+      if ! rsync -a --ignore-existing "$src/" "$MAIN_DIR/$item/" 2>/dev/null; then
+        printf '%sbaton:%s could not copy %s into %s (disk full?). Left as is; will retry next launch.\n' "$Y" "$X" "$src" "$MAIN_DIR/$item" >&2
+        continue
+      fi
+      mkdir -p "$bk" && mv "$src" "$bk/"
+    fi
+    ln -s "$MAIN_DIR/$item" "$src"
+  done
+  for item in $SHARED_FILES; do
+    src="$acc/$item"
+    [ -L "$src" ] && continue
+    if [ -e "$src" ]; then
+      if [ "$item" = history.jsonl ]; then
+        cat "$src" >>"$MAIN_DIR/$item"
+      elif [ ! -e "$MAIN_DIR/$item" ]; then
+        cp "$src" "$MAIN_DIR/$item"
+      fi
+      mkdir -p "$bk" && mv "$src" "$bk/"
+    fi
+    [ -e "$MAIN_DIR/$item" ] && ln -s "$MAIN_DIR/$item" "$src"
+  done
+  return 0
+}
+
+# ---- the real claude ---------------------------------------------------------
+
+# A Baton shim (any copy, anywhere) is a small script that says so. The real
+# claude is a large binary, so the size check keeps this from reading it.
+is_shim() {
+  local size; size=$(stat -L -f %z "$1" 2>/dev/null) || return 1
+  [ "$size" -lt 4096 ] && grep -q 'Baton shim' "$1" 2>/dev/null
+}
+
+real_claude() {
+  if [ -n "${BATON_CLAUDE:-}" ]; then echo "$BATON_CLAUDE"; return 0; fi
+  local d IFS=:
+  for d in $PATH "$HOME/.local/bin" "$HOME/.claude/local" /opt/homebrew/bin /usr/local/bin; do
+    [ -n "$d" ] && [ -x "$d/claude" ] && [ ! -d "$d/claude" ] || continue
+    is_shim "$d/claude" && continue
+    echo "$d/claude"; return 0
+  done
+  return 1
+}
+
+# Start claude on an account. Replaces this process.
+launch() {
+  local n="$1"; shift
+  local bin; bin=$(real_claude) || die "Claude Code is not installed. See https://docs.claude.com/en/docs/claude-code"
+  if [ "$n" = main ]; then
+    unset CLAUDE_CONFIG_DIR # setting it to ~/.claude would use a different login
+  else
+    link_shared "$n"
+    export CLAUDE_CONFIG_DIR; CLAUDE_CONFIG_DIR=$(acc_dir "$n")
+  fi
+  # A claude started from inside this session (through the shim) stays on this
+  # account, even if the active account is another one.
+  export BATON_ACCOUNT="$n"
+  umask "$USER_UMASK"
+  exec "$bin" "$@"
+}
+
+# One account's `claude auth status` JSON into file $2 (empty if it fails or
+# takes longer than AUTH_TIMEOUT, so one stuck account can't hang the list).
+auth_status() {
+  local n="$1" out="$2" bin; bin=$(real_claude) || return 0
+  if [ "$n" = main ]; then
+    (unset CLAUDE_CONFIG_DIR; exec "$bin" auth status) >"$out" 2>/dev/null &
+  else
+    (CLAUDE_CONFIG_DIR=$(acc_dir "$n") exec "$bin" auth status) >"$out" 2>/dev/null &
+  fi
+  local pid=$! waited=0
+  while kill -0 "$pid" 2>/dev/null; do
+    if [ "$waited" -ge $((AUTH_TIMEOUT * 10)) ]; then
+      kill "$pid" 2>/dev/null; : >"$out"; break
+    fi
+    sleep 0.1; waited=$((waited + 1))
+  done
+  wait "$pid" 2>/dev/null
+  return 0
+}
+
+# ---- JSON (osascript JavaScript, always present on macOS) --------------------
+
+js() {
+  local script="$1"; shift
+  osascript -l JavaScript - "$@" <<EOF
+ObjC.import('Foundation');
+function readText(p) {
+  const s = \$.NSString.stringWithContentsOfFileEncodingError(p, \$.NSUTF8StringEncoding, null);
+  return s.isNil() ? null : s.js;
+}
+function readJSON(p) { try { const t = readText(p); return t ? JSON.parse(t) : null; } catch (e) { return null; } }
+function writeText(p, t) { return \$(t).writeToFileAtomicallyEncodingError(p, true, \$.NSUTF8StringEncoding, null); }
+$script
+EOF
+}
+
+# ---- commands ----------------------------------------------------------------
+
+cmd_list() {
+  local json=0 fast=0 a
+  for a in "$@"; do
+    case "$a" in --json) json=1 ;; --fast) fast=1 ;; *) die "unknown option '$a'" ;; esac
+  done
+  LIST_TMP=$(mktemp -d "${TMPDIR:-/tmp}/baton.XXXXXX") || die "could not make a temp folder"
+  local tmp="$LIST_TMP"
+  trap 'rm -rf "$LIST_TMP"' EXIT
+  trap 'rm -rf "$LIST_TMP"; exit 130' INT TERM
+  local cur; cur=$(active_or_main)
+  local args=() i=0
+  for a in $(accounts); do
+    i=$((i + 1))
+    [ "$fast" = 1 ] || auth_status "$a" "$tmp/$i" &
+    args+=("$a" "$(acc_json "$a")" "$tmp/$i" "$(label_of "$a")" "$(usage_file "$a")" "$(stat -f %m "$(usage_file "$a")" 2>/dev/null)")
+  done
+  wait
+  js '
+function run(argv) {
+  const [mode, cur] = argv.splice(0, 2);
+  const now = Date.now(), nowS = now / 1000, out = [];
+  // A window whose reset time has passed is empty again, whatever was recorded.
+  const win = w => {
+    if (!w || typeof w.used_percentage !== "number") return null;
+    const r = typeof w.resets_at === "number" ? w.resets_at : null;
+    return r !== null && r <= nowS ? { pct: 0, resetsAt: null } : { pct: Math.round(w.used_percentage), resetsAt: r };
+  };
+  const usage = (file, mtime) => {
+    const rl = (readJSON(file) || {}).rate_limits;
+    if (!rl) return null;
+    const u = { fiveHour: win(rl.five_hour), sevenDay: win(rl.seven_day), asOf: Number(mtime) || null };
+    return u.fiveHour || u.sevenDay ? u : null;
+  };
+  const short = u => !u ? "" : [u.fiveHour && "5h " + u.fiveHour.pct + "%", u.sevenDay && "7d " + u.sevenDay.pct + "%"].filter(Boolean).join(" · ");
+  for (let i = 0; i < argv.length; i += 6) {
+    const name = argv[i], cfg = readJSON(argv[i + 1]) || {}, st = readJSON(argv[i + 2]);
+    const acct = cfg.oauthAccount || {};
+    const r = { name, label: argv[i + 3], active: name === cur, email: (st && st.email) || acct.emailAddress || null,
+                loggedIn: st ? !!st.loggedIn : null, plan: null, org: null, expiresAt: null, daysLeft: null,
+                usage: usage(argv[i + 4], argv[i + 5]) };
+    if (st && st.loggedIn) {
+      r.plan = st.subscriptionType || st.authMethod || null;
+      r.org = st.orgName || null;
+      if (st.loginExpiresAt) { r.expiresAt = st.loginExpiresAt; r.daysLeft = Math.floor((Date.parse(st.loginExpiresAt) - now) / 864e5); }
+    }
+    out.push(r);
+  }
+  if (mode === "json") return JSON.stringify(out, null, 2);
+  return out.map(r => [r.active ? "*" : " ", r.label, r.loggedIn === null ? "?" : r.loggedIn ? "in" : "out",
+                       r.email || "", r.plan || "", r.daysLeft === null ? "" : r.daysLeft, short(r.usage)].join("\x1f")).join("\n");
+}' "$([ "$json" = 1 ] && echo json || echo tsv)" "$cur" "${args[@]}" >"$tmp/out"
+  rm -f "$tmp"/[0-9]*
+  if [ "$json" = 1 ]; then cat "$tmp/out"; rm -rf "$tmp"; return 0; fi
+  local mark name st email plan days use line
+  while IFS=$'\x1f' read -r mark name st email plan days use; do
+    case "$days" in "" | *[!0-9-]*) days="" ;; esac
+    case "$st" in
+      in) line="${G}✓ logged in${X}  $email  ${D}$plan${X}"
+          if [ -n "$days" ]; then
+            if [ "$days" -gt 3 ]; then line="$line ${G}(${days}d left)${X}"; else line="$line ${Y}(${days}d left)${X}"; fi
+          fi ;;
+      out) line="${R}✗ logged out${X}"; [ -n "$email" ] && line="$line  ${D}(was $email)${X}" ;;
+      *) line="${D}$email${X}" ;;
+    esac
+    [ -n "$use" ] && line="$line  ${C}$use${X}"
+    printf '%s %s%-10s%s %s\n' "$mark" "$B" "$name" "$X" "$line"
+  done <"$tmp/out"
+  rm -rf "$tmp"
+}
+
+cmd_use() {
+  local n
+  if [ -z "${1:-}" ]; then # no name: the next account in the list
+    local cur first="" next="" seen=0 a; cur=$(active_or_main)
+    for a in $(accounts); do
+      [ -z "$first" ] && first="$a"
+      if [ "$seen" = 1 ]; then next="$a"; break; fi
+      [ "$a" = "$cur" ] && seen=1
+    done
+    n="${next:-$first}"
+  else
+    n=$(need_account "$1") || exit 1
+  fi
+  echo "$n" >"$ACTIVE_FILE"
+  say "Active account: ${B}$(label_of "$n")${X}"
+}
+
+# baton add [name] [--no-login] [--porcelain]. With no name the folder gets an
+# id (account2, account3…) and the display name comes from the email on sign-in.
+cmd_add() {
+  local n="" login=1 porcelain=0 a
+  for a in "$@"; do
+    case "$a" in --no-login) login=0 ;; --porcelain) porcelain=1; login=0 ;; -*) die "unknown option '$a'" ;; *) n="$a" ;; esac
+  done
+  if [ -z "$n" ]; then
+    local i=2; while [ -e "$(acc_dir "account$i")" ] || [ -L "$(acc_dir "account$i")" ]; do i=$((i + 1)); done
+    n="account$i"
+  fi
+  valid_name "$n" || die "account names use letters, digits, - and _ only"
+  label_taken "$n" && die "an account is already called '$n'"
+  [ "$(norm "$n")" = main ] && die "'$n' is the main account"
+  exists "$n" && die "account '$n' already exists"
+  [ -e "$(acc_dir "$n")" ] || [ -L "$(acc_dir "$n")" ] && die "$(acc_dir "$n") exists but is not a plain folder (a link?); Baton won't use it"
+  mkdir -p "$(acc_dir "$n")" && link_shared "$n"
+  if [ "$porcelain" = 1 ]; then echo "$n"; return 0; fi
+  say "Added account ${B}$n${X}."
+  if [ "$login" = 1 ]; then
+    say "Opening your browser to sign in…"
+    cmd_login "$n"
+  else
+    say "Sign in with: baton login $n"
+  fi
+}
+
+# Sign an account in. Claude Code opens the browser and finishes on its own when
+# the browser hands back. Works without a terminal, so the app can drive it.
+cmd_login() {
+  local n; n=$(need_account "${1:-}") || exit 1
+  local bin; bin=$(real_claude) || die "Claude Code is not installed. See https://docs.claude.com/en/docs/claude-code"
+  link_shared "$n"
+  local rc
+  if [ -t 0 ]; then
+    run_on "$n" "$bin" auth login; rc=$?
+  else
+    # Background + trap, so stopping baton (Cancel in the app) also stops claude.
+    (exec_on "$n" "$bin" auth login) & # one subshell that becomes claude, so $! is claude
+    local pid=$!
+    trap 'kill "$pid" 2>/dev/null; exit 130' INT TERM
+    # If whoever started us (the app) goes away, stop: nobody is waiting any more.
+    local parent=$PPID
+    while kill -0 "$pid" 2>/dev/null; do
+      if ! kill -0 "$parent" 2>/dev/null; then kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; exit 130; fi
+      sleep 1
+    done
+    wait "$pid"; rc=$?
+    trap - INT TERM
+  fi
+  [ "$rc" = 0 ] || exit "$rc"
+  auto_label "$n"
+  local st; st=$(mktemp "${TMPDIR:-/tmp}/baton.XXXXXX"); auth_status "$n" "$st"
+  local email; email=$(sed -n 's/.*"email" *: *"\([^"]*\)".*/\1/p' "$st" | head -n 1); rm -f "$st"
+  say "Signed in ${email:+as $email }on ${B}$(label_of "$n")${X}."
+}
+
+# Replace the current (sub)shell with a command on account $1.
+exec_on() {
+  local n="$1"; shift
+  if [ "$n" = main ]; then unset CLAUDE_CONFIG_DIR
+  else export CLAUDE_CONFIG_DIR; CLAUDE_CONFIG_DIR=$(acc_dir "$n"); fi
+  umask "$USER_UMASK"
+  exec "$@"
+}
+run_on() { (exec_on "$@"); }
+
+# An auto-named account (account2…) takes its display name from the email.
+auto_label() {
+  local n="$1"
+  case "$n" in account[0-9]*) ;; *) return 0 ;; esac
+  [ -s "$(label_file "$n")" ] && return 0
+  local st; st=$(mktemp "${TMPDIR:-/tmp}/baton.XXXXXX"); auth_status "$n" "$st"
+  local email; email=$(sed -n 's/.*"email" *: *"\([^"]*\)".*/\1/p' "$st" | head -n 1); rm -f "$st"
+  local base="${email%%@*}" l i=2
+  base=$(printf '%s' "$base" | tr -cd 'A-Za-z0-9._-' | cut -c1-30)
+  [ -n "$base" ] || return 0
+  l="$base"
+  while label_taken "$l" "$n"; do l="$base-$i"; i=$((i + 1)); done
+  set_label "$n" "$l"
+}
+
+cmd_rename() {
+  local n; n=$(need_account "${1:-}") || exit 1
+  local l="${2:-}"
+  valid_label "$l" || die "usage: baton rename <account> <new name> (up to 40 characters)"
+  label_taken "$l" "$n" && die "an account is already called '$l'"
+  set_label "$n" "$l"
+  say "Renamed to ${B}$l${X}."
+}
+
+cmd_remove() {
+  local n yes=0
+  [ "${2:-}" = --yes ] && yes=1
+  n=$(need_account "${1:-}") || exit 1
+  [ "$n" = main ] && die "the main account can't be removed"
+  if [ "$yes" = 0 ]; then
+    [ -t 0 ] || die "add --yes to remove without asking"
+    printf 'Remove account %s? It is logged out and its folder moves to the Trash. [y/N] ' "$n"
+    local r; read -r r; case "$r" in y | Y) ;; *) say "Kept."; return 1 ;; esac
+  fi
+  local bin; if bin=$(real_claude); then CLAUDE_CONFIG_DIR=$(acc_dir "$n") "$bin" auth logout >/dev/null 2>&1; fi
+  mkdir -p "$HOME/.Trash"
+  mv "$(acc_dir "$n")" "$HOME/.Trash/claude-acc$n-$(date +%Y%m%d%H%M%S)" || die "could not move the folder"
+  [ "$(cat "$ACTIVE_FILE" 2>/dev/null)" = "$n" ] && echo main >"$ACTIVE_FILE"
+  say "Removed $n."
+}
+
+# Copy MCP servers from one account into all others. Adds only; never
+# overwrites or deletes. A running session rewrites its file, so close them first.
+cmd_sync() {
+  local from=main a
+  [ "${1:-}" = --from ] && { from=$(need_account "${2:-}") || exit 1; }
+  for a in $(accounts); do link_shared "$a"; done
+  local args=()
+  for a in $(accounts); do
+    [ "$a" = "$from" ] && continue
+    [ -f "$(acc_json "$a")" ] && args+=("$a" "$(resolve "$(acc_json "$a")")")
+  done
+  [ ${#args[@]} -gt 0 ] || { say "Shared folders linked. No other logged-in accounts to copy MCP servers to."; return 0; }
+  js '
+function run(argv) {
+  const src = readJSON(argv.shift());
+  if (!src) return "No MCP servers in the source account.";
+  const servers = src.mcpServers || {}, out = [];
+  for (let i = 0; i < argv.length; i += 2) {
+    const name = argv[i], file = argv[i + 1], cfg = readJSON(file);
+    if (!cfg) { out.push(`  ${name}: skipped (could not read its config)`); continue; }
+    cfg.mcpServers = cfg.mcpServers || {};
+    const added = Object.keys(servers).filter(k => !(k in cfg.mcpServers));
+    added.forEach(k => cfg.mcpServers[k] = servers[k]);
+    if (added.length && !writeText(file, JSON.stringify(cfg, null, 2))) { out.push(`  ${name}: FAILED to write`); continue; }
+    out.push(`  ${name}: ` + (added.length ? "added " + added.join(", ") : "up to date"));
+  }
+  return out.join("\n");
+}' "$(resolve "$(acc_json "$from")")" "${args[@]}"
+  for a in $(accounts); do [ -f "$(acc_json "$a")" ] && chmod 600 "$(resolve "$(acc_json "$a")")"; done
+  return 0
+}
+
+# baton pass [name] [claude args]. Hand this folder's latest session to another
+# account and make that account active. With no name: the next signed-in
+# account, skipping any that is known to be at its limit.
+cmd_pass() {
+  local cur target=""; cur=$(active) || exit 1
+  if [ -n "${1:-}" ] && [ "${1#-}" = "$1" ]; then
+    target=$(need_account "$1") || exit 1; shift
+    [ "$target" = "$cur" ] && die "this session is already on $(label_of "$cur")"
+  else
+    local tmp; tmp=$(mktemp "${TMPDIR:-/tmp}/baton.XXXXXX") || die "could not make a temp file"
+    "$BATON_SELF" list --json >"$tmp"
+    target=$(js '
+function run(argv) {
+  const all = readJSON(argv[0]) || [], at = all.findIndex(a => a.name === argv[1]);
+  const rest = all.slice(at + 1).concat(all.slice(0, Math.max(at, 0))).filter(a => a.name !== argv[1] && a.loggedIn);
+  const full = a => !!a.usage && [a.usage.fiveHour, a.usage.sevenDay].some(w => w && w.pct >= 100);
+  const pick = rest.find(a => !full(a)) || rest[0];
+  return pick ? pick.name : "";
+}' "$tmp" "$cur")
+    rm -f "$tmp"
+    [ -n "$target" ] || die "no other signed-in account to pass to. Add one: baton add"
+  fi
+  echo "$target" >"$ACTIVE_FILE"
+  say "Passing from ${B}$(label_of "$cur")${X} to ${B}$(label_of "$target")${X}…"
+  launch "$target" --continue "$@"
+}
+
+# ---- usage -------------------------------------------------------------------
+
+# Claude Code tells its status line command how much of the account's limits is
+# used. With tracking on, this is that command: it keeps the latest report in
+# the account's folder, then runs the user's own status line (--wrap), if any.
+# It runs on every status line refresh, so it stays cheap and never fails.
+cmd_statusline() {
+  local input f; input=$(cat)
+  case "$input" in
+    *'"rate_limits"'*)
+      f="${CLAUDE_CONFIG_DIR:-$MAIN_DIR}/.baton-usage.json"
+      printf '%s\n' "$input" >"$f.tmp" 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null ;;
+  esac
+  if [ "${1:-}" = --wrap ] && [ -n "${2:-}" ]; then
+    umask "$USER_UMASK"
+    printf '%s' "$input" | sh -c "$2"
+  fi
+  return 0
+}
+
+# baton usage [--enable | --disable | --status]. Tracking is one entry in
+# ~/.claude/settings.json (statusLine), which every account shares.
+cmd_usage() {
+  local mode=show
+  case "${1:-}" in
+    "") ;;
+    --enable | on) mode=enable ;;
+    --disable | off) mode=disable ;;
+    --status) mode=status ;;
+    *) die "usage: baton usage [--enable | --disable]" ;;
+  esac
+  local file self="$BATON_SELF" out
+  file=$(resolve "$MAIN_DIR/settings.json")
+  [ -x "$BATON_HOME/bin/baton" ] && self="$BATON_HOME/bin/baton"
+  if [ "$mode" = enable ] && [ -f "$file" ] && [ ! -e "$file.before-baton" ]; then cp -p "$file" "$file.before-baton"; fi
+  [ "$mode" = enable ] && mkdir -p "$MAIN_DIR"
+  out=$(js '
+function run(argv) {
+  const [mode, file, baton] = argv, text = readText(file);
+  let cfg = {};
+  if (text && text.trim()) { try { cfg = JSON.parse(text); } catch (e) { return "ERR " + file + " is not valid JSON; left as is"; } }
+  const sl = cfg.statusLine, cmd = sl && typeof sl.command === "string" ? sl.command : null;
+  // Ours:  \x27<baton>\x27 statusline [--wrap \x27<their command>\x27 2>/dev/null || ( <their command> )]
+  const m = cmd && cmd.match(/baton\x27 statusline(?: --wrap \x27([\s\S]*)\x27 2>\/dev\/null \|\| \([\s\S]*\))?$/);
+  if (mode === "status" || mode === "show") return m ? "on" : "off";
+  const q = s => "\x27" + s.replace(/\x27/g, "\x27\\\x27\x27") + "\x27";
+  if (mode === "enable") {
+    if (m) return "on";
+    if (sl && !cmd) return "ERR settings.json has a statusLine Baton does not understand; left as is";
+    // If baton is ever gone, the shell falls through to their own command.
+    const mine = q(baton) + " statusline" + (cmd ? " --wrap " + q(cmd) + " 2>/dev/null || ( " + cmd + "\n)" : "");
+    cfg.statusLine = Object.assign({}, sl || {}, { type: "command", command: mine });
+  } else {
+    if (!m) return "off";
+    if (m[1]) cfg.statusLine = Object.assign({}, sl, { command: m[1].replace(/\x27\\\x27\x27/g, "\x27") });
+    else delete cfg.statusLine;
+  }
+  return writeText(file, JSON.stringify(cfg, null, 2) + "\n") ? (mode === "enable" ? "on" : "off") : "ERR could not write " + file;
+}' "$mode" "$file" "$self")
+  case "$out" in
+    ERR*) die "${out#ERR }" ;;
+    on | off) ;;
+    *) die "could not read $file" ;;
+  esac
+  case "$mode" in
+    status) say "$out" ;;
+    enable) say "Usage tracking is on. Each account's usage shows up after its next session." ;;
+    disable) say "Usage tracking is off. Your status line is back as it was." ;;
+    show)
+      if [ "$out" = on ]; then say "${D}Usage tracking: on (as last seen in each account's sessions)${X}"
+      else say "${D}Usage tracking: off. Turn it on with: baton usage --enable${X}"; fi
+      cmd_list ;;
+  esac
+}
+
+cmd_install() {
+  local src; src=$(cd "$(dirname "$0")" && pwd)
+  mkdir -p "$BATON_HOME/bin"
+  if [ "$src" != "$BATON_HOME/bin" ]; then
+    cp "$src/baton" "$BATON_HOME/bin/baton"
+    cp "$src/claude" "$BATON_HOME/bin/claude"
+  fi
+  chmod +x "$BATON_HOME/bin/baton" "$BATON_HOME/bin/claude"
+  local line="export PATH=\"$BATON_HOME/bin:\$PATH\" # baton"
+  local rc added=""
+  for rc in "$HOME/.zshrc" "$HOME/.bash_profile"; do
+    [ -f "$rc" ] || [ "$rc" = "$HOME/.zshrc" ] || continue
+    grep -qF "# baton" "$rc" 2>/dev/null && continue
+    printf '\n%s\n' "$line" >>"$rc" && added="$added $rc"
+  done
+  say "Installed to $BATON_HOME/bin."
+  [ -n "$added" ] && say "Added it to PATH in:$added. Open a new terminal."
+  if [ -f "$HOME/.zshrc" ] && grep -qE '^(function claude|claude\(\))' "$HOME/.zshrc"; then
+    say "${Y}Note:${X} ~/.zshrc defines its own claude function, which runs before Baton's."
+  fi
+}
+
+cmd_doctor() {
+  local bin
+  say "${B}Baton $BATON_VERSION${X}"
+  if bin=$(real_claude); then say "  claude:   $bin"; else say "  claude:   ${R}not found${X}"; fi
+  say "  active:   $( (active) 2>&1)"
+  say "  accounts: $(accounts | tr '\n' ' ')"
+  case ":$PATH:" in
+    *":$BATON_HOME/bin:"*) say "  PATH:     ${G}ok${X}" ;;
+    *) say "  PATH:     ${Y}$BATON_HOME/bin is not on PATH (run: baton install)${X}" ;;
+  esac
+  local a item broken=0
+  for a in $(accounts); do
+    [ "$a" = main ] && continue
+    for item in $SHARED_DIRS $SHARED_FILES; do
+      [ -e "$MAIN_DIR/$item" ] || continue
+      [ -L "$(acc_dir "$a")/$item" ] || { say "  ${Y}$a: $item is not shared yet (fixed on next launch)${X}"; broken=1; }
+    done
+  done
+  [ "$broken" = 0 ] && say "  sharing:  ${G}ok${X}"
+  return 0
+}
+
+usage() {
+  cat <<EOF
+${B}Baton${X} — switch between Claude Code accounts, keep one shared history.
+
+${B}Usage${X}
+  ${C}baton${X}                        list accounts and their login status
+  ${C}baton use${X} [name]             make an account active (no name: the next one)
+  ${C}baton run${X} <name> [args]      run claude on <name> once, without switching
+  ${C}baton pass${X} [name]            continue this folder's last session on another account
+  ${C}baton usage${X} [--enable]       show each account's usage (--enable: start tracking it)
+  ${C}baton add${X} [name]             add an account and sign in (no name: named from its email)
+  ${C}baton login${X} <name>           sign an account in again
+  ${C}baton rename${X} <name> <new>    change an account's display name
+  ${C}baton remove${X} <name>          log out and move the account to the Trash
+  ${C}baton sync${X} [--from <name>]   share folders and copy MCP servers to all accounts
+  ${C}baton install${X}                put baton and its claude command on PATH
+  ${C}baton doctor${X}                 check the setup
+
+  ${C}claude${X} [args]                (after install) claude on the active account
+  BATON_ACCOUNT=<name> claude      one run on <name>
+
+${D}Sessions, settings, skills and plugins are shared; only logins differ.
+Resume a session from any account with: baton run <name> -r${X}
+EOF
+}
+
+main() {
+  local cmd="${1:-list}"; [ $# -gt 0 ] && shift
+  case "$cmd" in
+    list | ls | who) cmd_list "$@" ;;
+    use | switch) cmd_use "$@" ;;
+    run | as) local n; n=$(need_account "${1:-}") || exit 1; shift; launch "$n" "$@" ;;
+    exec) local n; n=$(active) || exit 1; launch "$n" "$@" ;;
+    add) cmd_add "$@" ;;
+    login) cmd_login "$@" ;;
+    rename) cmd_rename "$@" ;;
+    remove | rm) cmd_remove "$@" ;;
+    sync) cmd_sync "$@" ;;
+    pass) cmd_pass "$@" ;;
+    usage) cmd_usage "$@" ;;
+    statusline) cmd_statusline "$@" ;;
+    install) cmd_install ;;
+    doctor) cmd_doctor ;;
+    active) active ;;
+    __claude) real_claude ;; # for the app: where claude is, or exit 1
+    __link) exists "${1:-}" && cmd__link "$1" ;;
+    version | --version | -v) say "$BATON_VERSION" ;;
+    help | --help | -h) usage ;;
+    *) die "unknown command '$cmd'. Run: baton help" ;;
+  esac
+}
+
+main "$@"

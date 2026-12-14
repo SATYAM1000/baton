@@ -1,0 +1,3 @@
+#!/bin/sh
+# Baton shim: runs Claude Code on the active account (see `baton help`).
+exec "$(cd "$(dirname "$0")" && pwd)/baton" exec "$@"
