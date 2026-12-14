@@ -16,12 +16,25 @@ session from any account.
 
 ## Install
 
-Download `Baton.dmg`, drag Baton to Applications, open it, then
-**Settings → Terminal command → Install**. Or from a clone:
+With Homebrew (also puts `baton` on your PATH, and opens without a security prompt):
+
+```sh
+brew install --cask SATYAM1000/tap/baton
+```
+
+Or download [`Baton.dmg`](https://github.com/SATYAM1000/baton/releases/latest/download/Baton.dmg)
+and drag Baton to Applications. Baton is not yet signed with an Apple Developer
+ID, so macOS blocks the first launch: open it once, then choose **Open Anyway**
+in System Settings → Privacy & Security.
+
+Then **Settings → Command line tool → Install**, which makes plain `claude`
+follow the active account. Or, from a clone, without the app:
 
 ```sh
 bin/baton install      # copies baton + a claude shim to ~/.baton/bin, adds it to PATH
 ```
+
+Website: <https://satyam1000.github.io/baton/>
 
 ## Use
 
@@ -90,6 +103,10 @@ Release (needs an Apple Developer ID):
 SIGN_IDENTITY="Developer ID Application: … (TEAMID)" scripts/build-app.sh
 SIGN_IDENTITY="…" NOTARY_PROFILE=baton scripts/make-dmg.sh
 ```
+
+Without a Developer ID both scripts still work; the app is then ad-hoc signed.
+Publish `dist/Baton-<version>.dmg` on the GitHub release as `Baton.dmg`, then
+update `version` and `sha256` in the cask (github.com/SATYAM1000/homebrew-tap).
 
 Requirements: macOS 13+. The CLI needs only bash 3.2 and `osascript`, both
 built into macOS.

@@ -134,6 +134,7 @@
     <p class="lede">Baton is a macOS menu bar app and command line tool for people with more than one Claude Code account. Each account keeps its own login; your sessions, settings and skills are shared, so any account can pick up where another stopped.</p>
     <div class="cta">
       <a class="btn primary" href="#install">Install Baton</a>
+      <a class="btn" href="https://github.com/SATYAM1000/baton/releases/latest/download/Baton.dmg">Download .dmg</a>
       <a class="btn" href="https://github.com/SATYAM1000/baton">
         <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.69 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.18 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.42-2.7 5.4-5.26 5.68.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5Z"/></svg>
         View source
@@ -213,26 +214,23 @@ Active account: <span class="b">client</span>
 
 <section id="install">
   <h2>Install</h2>
-  <p class="sub">There is no signed download yet, so for now Baton is built from source. It takes about a minute and needs only Apple’s command line tools.</p>
+  <p class="sub">Two ways to get the app. Both give you the menu bar app; Homebrew also puts the <code>baton</code> command on your PATH.</p>
   <div class="install">
     <div class="card">
-      <h3>Menu bar app</h3>
-      <p>Builds <code>Baton.app</code> and opens it. Then use Settings → Command line tool → Install.</p>
-<pre>git clone https://github.com/SATYAM1000/baton
-cd baton
-scripts/build-app.sh
-open dist/Baton.app</pre>
+      <h3>Homebrew</h3>
+      <p>The smoothest route: one command, and it opens without a security prompt.</p>
+<pre>brew install --cask SATYAM1000/tap/baton
+open -a Baton</pre>
     </div>
     <div class="card">
-      <h3>Command line only</h3>
-      <p>Puts <code>baton</code> and a <code>claude</code> shim in <code>~/.baton/bin</code> and adds it to your PATH.</p>
-<pre>git clone https://github.com/SATYAM1000/baton
-cd baton
-bin/baton install
-baton add work</pre>
+      <h3>Download</h3>
+      <p>Open the disk image and drag Baton to Applications.</p>
+      <p><a class="btn primary" href="https://github.com/SATYAM1000/baton/releases/latest/download/Baton.dmg">Download Baton.dmg</a></p>
+      <p style="margin:0;font-size:14.5px">Baton is not yet signed with an Apple Developer ID, so macOS blocks the first launch. Open it once, then go to System Settings → Privacy &amp; Security and choose <b>Open Anyway</b>.</p>
     </div>
   </div>
-  <p class="note">Requires macOS 13 or later and Claude Code. The CLI needs only bash and <code>osascript</code>, both built into macOS. A locally built app is ad-hoc signed, which is fine on the Mac that built it.</p>
+  <p class="note">Then, in the app: Settings → Command line tool → Install, which also makes plain <code>claude</code> follow the active account. To build it yourself instead, clone the repo and run <code>scripts/build-app.sh</code>; for the command line alone, <code>bin/baton install</code>.</p>
+  <p class="note">Requires macOS 13 or later and Claude Code.</p>
 </section>
 </main>
 
