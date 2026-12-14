@@ -276,6 +276,7 @@ check "a crashed lock holder does not block" 'perl -e "alarm 5; exec @ARGV" "$RO
 
 check "list leaves no temp folders" '[ -z "$(ls "$TMPDIR")" ]'
 check "names with spaces or slashes are rejected" '! baton add "a b" --no-login 2>/dev/null && ! baton add "a/b" --no-login 2>/dev/null && ! baton use "../x" 2>/dev/null'
+check "a stray ~/.claude-accmain is not listed as a second main" 'mkdir -p "$HOME/.claude-accmain" "$HOME/.claude-acc1" && [ "$(baton list --fast | grep -c " main ")" = 1 ]'
 check "a symlinked account folder is ignored" 'ln -s /tmp "$HOME/.claude-acclinked" && ! baton list --fast | grep -q linked'
 
 teardown

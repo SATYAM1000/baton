@@ -53,6 +53,9 @@ accounts() {
   for d in "$ACCOUNT_PREFIX"*; do
     [ -d "$d" ] && [ ! -L "$d" ] || continue
     n="${d#"$ACCOUNT_PREFIX"}"
+    # ~/.claude-accmain (or -acc1) is not the main account, which is ~/.claude;
+    # listing it would show main twice. Other tools sometimes create one.
+    [ "$(norm "$n")" = main ] && continue
     valid_name "$n" && echo "$n"
   done
 }
