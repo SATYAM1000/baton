@@ -16,12 +16,11 @@ struct BatonApp: App {
                 .environmentObject(store)
         } label: {
             // The active account sits in the menu bar, so you always know which login new sessions use.
-            // With usage tracking on, its fullest limit sits beside the name; the icon
-            // turns into a warning from 80% (menu bar text can't carry colour).
+            // With usage tracking on, its fullest limit sits beside the name.
             let a = store.active
             let pct = a?.loggedIn == false ? nil : a?.usage?.peak
             HStack(spacing: 4) {
-                Image(systemName: (pct ?? 0) >= 80 ? "exclamationmark.triangle.fill" : "arrow.triangle.swap")
+                Image(systemName: "arrow.triangle.swap")
                 Text((a?.displayName ?? "Baton") + (pct.map { " \($0)%" } ?? ""))
             }
         }
