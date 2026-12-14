@@ -98,6 +98,9 @@ check "install puts baton and the shim in place" '[ -x "$BATON_HOME/bin/baton" ]
 check "install adds PATH to .zshrc once" 'baton install >/dev/null; [ "$(grep -c "# baton" "$HOME/.zshrc")" = 1 ]'
 check "shim runs the real claude, not itself" '[ "$(PATH="$BATON_HOME/bin:$PATH" BATON_ACCOUNT=work claude | head -1)" = "CFG=$HOME/.claude-accwork" ]'
 
+mkdir -p "$T/brewbin" "$T/brewhome" && ln -s "$ROOT/bin/baton" "$T/brewbin/baton" && cp "$T/fakebin/claude" "$T/brewbin/claude"
+check "install through a symlinked baton copies the shim, not a neighbouring claude" 'BATON_HOME="$T/brewhome" "$T/brewbin/baton" install >/dev/null && grep -q "Baton shim" "$T/brewhome/bin/claude" && [ ! -L "$T/brewhome/bin/baton" ]'
+
 # Login status
 echo "me@main.test" >"$HOME/.claude/.fake-login"
 echo "me@work.test" >"$HOME/.claude-accwork/.fake-login"

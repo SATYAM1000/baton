@@ -597,7 +597,8 @@ function run(argv) {
 }
 
 cmd_install() {
-  local src; src=$(cd "$(dirname "$0")" && pwd)
+  # Through links, so a baton linked onto PATH (Homebrew) still finds its shim.
+  local src; src=$(cd "$(dirname "$(resolve "$BATON_SELF")")" && pwd)
   mkdir -p "$BATON_HOME/bin"
   if [ "$src" != "$BATON_HOME/bin" ]; then
     cp "$src/baton" "$BATON_HOME/bin/baton"
